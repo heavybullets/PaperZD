@@ -1,10 +1,17 @@
 // Copyright 2017 ~ 2022 Critical Failure Studio Ltd. All rights reserved.
 
 #include "PaperZDAnimNotify_ParticleEffect.h"
+#include "Components/SceneComponent.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Particles/ParticleSystem.h"
+
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 #include "Kismet/GameplayStatics.h"
-#include "Particles/ParticleSystem.h"
-#include "ParticleHelper.h"
+using FPaperZDParticleSpawner = UGameplayStatics;
+#else
+#include "CascadeFunctionLibrary.h"
+using FPaperZDParticleSpawner = UCascadeFunctionLibrary;
+#endif
 
 #if ZD_VERSION_INLINED_CPP_SUPPORT
 #include UE_INLINE_GENERATED_CPP_BY_NAME(PaperZDAnimNotify_ParticleEffect)
@@ -64,7 +71,7 @@ void UPaperZDAnimNotify_ParticleEffect::OnReceiveNotify_Implementation(UPaperZDA
 
 		if (bAttached)
 		{
-			UGameplayStatics::SpawnEmitterAttached(PSTemplate, SequenceRenderComponent.Get(), SocketName, LocationOffset, RotationOffset, Scale);
+			FPaperZDParticleSpawner::SpawnEmitterAttached(PSTemplate, SequenceRenderComponent.Get(), SocketName, LocationOffset, RotationOffset, Scale);
 		}
 		else
 		{
@@ -73,7 +80,7 @@ void UPaperZDAnimNotify_ParticleEffect::OnReceiveNotify_Implementation(UPaperZDA
 			SpawnTransform.SetLocation(Transform.TransformPosition(LocationOffset));
 			SpawnTransform.SetRotation(Transform.GetRotation() * RotationOffsetQuat);
 			SpawnTransform.SetScale3D(Scale);
-			UParticleSystemComponent* System = UGameplayStatics::SpawnEmitterAtLocation(SequenceRenderComponent->GetWorld(), PSTemplate, SpawnTransform);
+			FPaperZDParticleSpawner::SpawnEmitterAtLocation(SequenceRenderComponent->GetWorld(), PSTemplate, SpawnTransform);
 		}
 	}
 	else if (!PSTemplate)
