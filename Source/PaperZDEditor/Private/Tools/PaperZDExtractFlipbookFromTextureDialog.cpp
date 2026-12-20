@@ -8,6 +8,7 @@
 #include "CanvasTypes.h"
 #include "ContentBrowserModule.h"
 #include "IContentBrowserSingleton.h"
+#include "ImageCore.h"
 #include "IPaperZDEditorProxy.h"
 #include "PackageTools.h"
 #include "PaperFlipbookFactory.h"
@@ -263,13 +264,34 @@ namespace SPaperZDExtractFlipbookFromTextureHelper
         return StructProp ? StructProp->ContainerPtrToValuePtr<FSpriteGeometryCollection>(Sprite) : nullptr;
     }
 
-    // Reads the alpha of the texture source, only the 8 bit BGRA source format is supported (the array is left empty otherwise)
+    // Reads the alpha of the texture source, one byte per pixel (the array is left empty if the source can't be read)
     void LoadTextureAlpha(UTexture2D* Texture, TArray<uint8>& OutAlpha)
     {
         OutAlpha.Reset();
+        if (!Texture)
+        {
+            return;
+        }
 
+#if PAPERZD_UE_5_3_OR_LATER
+        // Any source format is converted to 8 bit BGRA, so the alpha is read the same way for all of them
+        FImage SourceImage;
+        if (Texture->Source.GetMipImage(SourceImage, 0, 0, 0))
+        {
+            FImage BGRAImage;
+            SourceImage.CopyTo(BGRAImage, ERawImageFormat::BGRA8, EGammaSpace::Linear);
+
+            const TArrayView64<FColor> Pixels = BGRAImage.AsBGRA8();
+            OutAlpha.SetNumUninitialized(Pixels.Num());
+            for (int32 PixelIndex = 0; PixelIndex < OutAlpha.Num(); ++PixelIndex)
+            {
+                OutAlpha[PixelIndex] = Pixels[PixelIndex].A;
+            }
+        }
+#else
+        // Older engines only read the 8 bit BGRA source format
         TArray64<uint8> MipData;
-        if (Texture && Texture->Source.GetFormat() == TSF_BGRA8 && Texture->Source.GetMipData(MipData, 0))
+        if (Texture->Source.GetFormat() == TSF_BGRA8 && Texture->Source.GetMipData(MipData, 0))
         {
             OutAlpha.SetNumUninitialized(Texture->Source.GetSizeX() * Texture->Source.GetSizeY());
             for (int32 PixelIndex = 0; PixelIndex < OutAlpha.Num(); ++PixelIndex)
@@ -277,16 +299,21 @@ namespace SPaperZDExtractFlipbookFromTextureHelper
                 OutAlpha[PixelIndex] = MipData[PixelIndex * 4 + 3];
             }
         }
+#endif
     }
 
-    bool IsRectFullyTransparent(const UTexture2D* Texture, const TArray<uint8>& Alpha, const FIntRect& Rect)
+    // True if the alpha was read and matches the size of the texture source
+    bool IsTextureAlphaValid(const UTexture2D* Texture, const TArray<uint8>& Alpha)
+    {
+        return Texture && !Alpha.IsEmpty() && Alpha.Num() == Texture->Source.GetSizeX() * Texture->Source.GetSizeY();
+    }
+
+    // Finds the bounds of the non transparent pixels inside the rect, returns false if all of them are transparent (the alpha must be valid)
+    bool FindOpaqueBounds(const UTexture2D* Texture, const TArray<uint8>& Alpha, const FIntRect& Rect, FIntRect& OutBounds)
     {
         const int32 TextureWidth = Texture->Source.GetSizeX();
         const int32 TextureHeight = Texture->Source.GetSizeY();
-        if (Alpha.IsEmpty() || Alpha.Num() != TextureWidth * TextureHeight)
-        {
-            return false;
-        }
+        FIntRect Bounds(MAX_int32, MAX_int32, MIN_int32, MIN_int32);
 
         for (int32 Y = FMath::Max(Rect.Min.Y, 0); Y < FMath::Min(Rect.Max.Y, TextureHeight); ++Y)
         {
@@ -294,12 +321,27 @@ namespace SPaperZDExtractFlipbookFromTextureHelper
             {
                 if (Alpha[Y * TextureWidth + X] > 0)
                 {
-                    return false;
+                    Bounds.Min.X = FMath::Min(Bounds.Min.X, X);
+                    Bounds.Min.Y = FMath::Min(Bounds.Min.Y, Y);
+                    Bounds.Max.X = FMath::Max(Bounds.Max.X, X + 1);
+                    Bounds.Max.Y = FMath::Max(Bounds.Max.Y, Y + 1);
                 }
             }
         }
 
-        return true;
+        const bool bFoundOpaque = Bounds.Min.X != MAX_int32;
+        if (bFoundOpaque)
+        {
+            OutBounds = Bounds;
+        }
+
+        return bFoundOpaque;
+    }
+
+    bool IsRectFullyTransparent(const UTexture2D* Texture, const TArray<uint8>& Alpha, const FIntRect& Rect)
+    {
+        FIntRect Bounds;
+        return IsTextureAlphaValid(Texture, Alpha) && !FindOpaqueBounds(Texture, Alpha, Rect, Bounds);
     }
 
     // An empty sprite has nothing to fit the geometry to (the tight bounding box becomes invalid), so it gets no render geometry
@@ -777,7 +819,6 @@ void SPaperZDExtractFlipbookFromTextureDialog::ExtractFlipbooks()
     {
         const FPaperZDExtractFlipbookSettings& FlipbookSettings = DialogSettings->Flipbooks[i];
         FPaperZDExtractedFlipbook& ExtractedFlipbook = Flipbooks[i];
-        bool bUserCancelled = false;
 
         FString SpriteNamingTemplate = FlipbookSettings.Naming.SpriteNamingTemplate;
         if (SpriteNamingTemplate.Find(TEXT("{1}")) == INDEX_NONE && (FlipbookSettings.Extraction.NumCellsX > 1 || FlipbookSettings.Extraction.NumCellsY > 1))
@@ -883,18 +924,17 @@ void SPaperZDExtractFlipbookFromTextureDialog::ExtractFlipbooks()
             if (GWarn->ReceivedUserCancel())
             {
                 bCancelled = true;
-                bUserCancelled = true;
                 break;
             }
         }
 
-        if (bUserCancelled)
+        if (bCancelled)
         {
             break;
         }
 
-        bCancelled |= !FlipbookSettings.Flipbook.bGenerateFlipbook;
-        if (!bCancelled)
+        // Only skips this flipbook, the next ones and the animation assets are still generated
+        if (FlipbookSettings.Flipbook.bGenerateFlipbook)
         {
             Feedback.EnterProgressFrame(1, FText::Format(NSLOCTEXT("TiledIntegration", "TiledIntegration_GenerateFlipbook", "Flipbook {0}/{1}: Generating flipbook"), FText::AsNumber(i + 1), FText::AsNumber(NumFlipbooks)));
             UPaperFlipbookFactory* FlipbookFactory = NewObject<UPaperFlipbookFactory>();
@@ -1276,8 +1316,6 @@ void SPaperZDExtractFlipbookFromTextureDialog::InitializeFlipbookExtractSettings
     FlipbookSettings.Extraction.CellHeight = SourceTexture->GetImportedSize().Y;
 
     FlipbookSettings.Flipbook.Material = LoadObject<UMaterialInterface>(nullptr, TEXT("/Paper2D/MaskedUnlitSpriteMaterial"));
-    
-    FlipbookSettings.Sprite.Material = FlipbookSettings.Flipbook.Material;
 }
 
 void SPaperZDExtractFlipbookFromTextureDialog::InitializeAnimationSkinSettings(FPaperZDExtractFlipbooksAnimationSkinSettings& SkinSettings)
@@ -1411,52 +1449,19 @@ FIntRect FPaperZDExtractFlipbookFromTextureViewportClient::GetTightRect(const FI
         return *Cached;
     }
 
+    // Read the alpha of the texture once
     UTexture2D* Texture = TextureBeingExtracted.Get();
-    const int32 TextureWidth = Texture ? Texture->Source.GetSizeX() : 0;
-    const int32 TextureHeight = Texture ? Texture->Source.GetSizeY() : 0;
-
-    // Read the alpha of the texture once, only the 8 bit BGRA source format is supported
     if (!bTextureAlphaLoaded && Texture)
     {
         bTextureAlphaLoaded = true;
-        TArray64<uint8> MipData;
-        if (Texture->Source.GetFormat() == TSF_BGRA8 && Texture->Source.GetMipData(MipData, 0))
-        {
-            TextureAlpha.SetNumUninitialized(TextureWidth * TextureHeight);
-            for (int32 PixelIndex = 0; PixelIndex < TextureAlpha.Num(); ++PixelIndex)
-            {
-                TextureAlpha[PixelIndex] = MipData[PixelIndex * 4 + 3];
-            }
-        }
+        SPaperZDExtractFlipbookFromTextureHelper::LoadTextureAlpha(Texture, TextureAlpha);
     }
 
+    // A fully transparent sprite, or a texture that can't be read, keeps the source rect
     FIntRect Result = SpriteRect;
-    if (TextureAlpha.Num() == TextureWidth * TextureHeight && TextureAlpha.Num() > 0)
+    if (SPaperZDExtractFlipbookFromTextureHelper::IsTextureAlphaValid(Texture, TextureAlpha))
     {
-        FIntRect Bounds(MAX_int32, MAX_int32, MIN_int32, MIN_int32);
-        const int32 MinX = FMath::Max(SpriteRect.Min.X, 0);
-        const int32 MinY = FMath::Max(SpriteRect.Min.Y, 0);
-        const int32 MaxX = FMath::Min(SpriteRect.Max.X, TextureWidth);
-        const int32 MaxY = FMath::Min(SpriteRect.Max.Y, TextureHeight);
-        for (int32 Y = MinY; Y < MaxY; ++Y)
-        {
-            for (int32 X = MinX; X < MaxX; ++X)
-            {
-                if (TextureAlpha[Y * TextureWidth + X] > 0)
-                {
-                    Bounds.Min.X = FMath::Min(Bounds.Min.X, X);
-                    Bounds.Min.Y = FMath::Min(Bounds.Min.Y, Y);
-                    Bounds.Max.X = FMath::Max(Bounds.Max.X, X + 1);
-                    Bounds.Max.Y = FMath::Max(Bounds.Max.Y, Y + 1);
-                }
-            }
-        }
-
-        // A fully transparent sprite keeps the source rect
-        if (Bounds.Min.X != MAX_int32)
-        {
-            Result = Bounds;
-        }
+        SPaperZDExtractFlipbookFromTextureHelper::FindOpaqueBounds(Texture, TextureAlpha, SpriteRect, Result);
     }
 
     TightRectCache.Add(Key, Result);
@@ -1473,6 +1478,8 @@ void FPaperZDExtractFlipbookFromTextureViewportClient::DrawBoundingBoxPreview(FC
     {
         BaseType = ESpritePolygonMode::TightBoundingBox;
     }
+
+    // The preview is approximate: a fully transparent sprite still shows its source rect even though it gets no render geometry, and Diced shows a single box instead of the diced cells
 
     // Only the box based geometry types can be previewed
     FIntRect BaseRect;
