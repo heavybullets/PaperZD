@@ -8,6 +8,7 @@
 #include "CanvasTypes.h"
 #include "ContentBrowserModule.h"
 #include "IContentBrowserSingleton.h"
+#include "ImageCore.h"
 #include "IPaperZDEditorProxy.h"
 #include "PackageTools.h"
 #include "PaperFlipbookFactory.h"
@@ -256,6 +257,142 @@ namespace SPaperZDExtractFlipbookFromTextureHelper
 
         return PivotPoint;
     }
+
+    FSpriteGeometryCollection* GetRenderGeometry(UPaperSprite* Sprite)
+    {
+        const FStructProperty* StructProp = FindFProperty<FStructProperty>(UPaperSprite::StaticClass(), TEXT("RenderGeometry"));
+        return StructProp ? StructProp->ContainerPtrToValuePtr<FSpriteGeometryCollection>(Sprite) : nullptr;
+    }
+
+    // Reads the alpha of the texture source, one byte per pixel (the array is left empty if the source can't be read)
+    void LoadTextureAlpha(UTexture2D* Texture, TArray<uint8>& OutAlpha)
+    {
+        OutAlpha.Reset();
+        if (!Texture)
+        {
+            return;
+        }
+
+#if PAPERZD_UE_5_3_OR_LATER
+        // Any source format is converted to 8 bit BGRA, so the alpha is read the same way for all of them
+        FImage SourceImage;
+        if (Texture->Source.GetMipImage(SourceImage, 0, 0, 0))
+        {
+            FImage BGRAImage;
+            SourceImage.CopyTo(BGRAImage, ERawImageFormat::BGRA8, EGammaSpace::Linear);
+
+            const TArrayView64<FColor> Pixels = BGRAImage.AsBGRA8();
+            OutAlpha.SetNumUninitialized(Pixels.Num());
+            for (int32 PixelIndex = 0; PixelIndex < OutAlpha.Num(); ++PixelIndex)
+            {
+                OutAlpha[PixelIndex] = Pixels[PixelIndex].A;
+            }
+        }
+#else
+        // Older engines only read the 8 bit BGRA source format
+        TArray64<uint8> MipData;
+        if (Texture->Source.GetFormat() == TSF_BGRA8 && Texture->Source.GetMipData(MipData, 0))
+        {
+            OutAlpha.SetNumUninitialized(Texture->Source.GetSizeX() * Texture->Source.GetSizeY());
+            for (int32 PixelIndex = 0; PixelIndex < OutAlpha.Num(); ++PixelIndex)
+            {
+                OutAlpha[PixelIndex] = MipData[PixelIndex * 4 + 3];
+            }
+        }
+#endif
+    }
+
+    // True if the alpha was read and matches the size of the texture source
+    bool IsTextureAlphaValid(const UTexture2D* Texture, const TArray<uint8>& Alpha)
+    {
+        return Texture && !Alpha.IsEmpty() && Alpha.Num() == Texture->Source.GetSizeX() * Texture->Source.GetSizeY();
+    }
+
+    // Finds the bounds of the non transparent pixels inside the rect, returns false if all of them are transparent (the alpha must be valid)
+    bool FindOpaqueBounds(const UTexture2D* Texture, const TArray<uint8>& Alpha, const FIntRect& Rect, FIntRect& OutBounds)
+    {
+        const int32 TextureWidth = Texture->Source.GetSizeX();
+        const int32 TextureHeight = Texture->Source.GetSizeY();
+        FIntRect Bounds(MAX_int32, MAX_int32, MIN_int32, MIN_int32);
+
+        for (int32 Y = FMath::Max(Rect.Min.Y, 0); Y < FMath::Min(Rect.Max.Y, TextureHeight); ++Y)
+        {
+            for (int32 X = FMath::Max(Rect.Min.X, 0); X < FMath::Min(Rect.Max.X, TextureWidth); ++X)
+            {
+                if (Alpha[Y * TextureWidth + X] > 0)
+                {
+                    Bounds.Min.X = FMath::Min(Bounds.Min.X, X);
+                    Bounds.Min.Y = FMath::Min(Bounds.Min.Y, Y);
+                    Bounds.Max.X = FMath::Max(Bounds.Max.X, X + 1);
+                    Bounds.Max.Y = FMath::Max(Bounds.Max.Y, Y + 1);
+                }
+            }
+        }
+
+        const bool bFoundOpaque = Bounds.Min.X != MAX_int32;
+        if (bFoundOpaque)
+        {
+            OutBounds = Bounds;
+        }
+
+        return bFoundOpaque;
+    }
+
+    bool IsRectFullyTransparent(const UTexture2D* Texture, const TArray<uint8>& Alpha, const FIntRect& Rect)
+    {
+        FIntRect Bounds;
+        return IsTextureAlphaValid(Texture, Alpha) && !FindOpaqueBounds(Texture, Alpha, Rect, Bounds);
+    }
+
+    // An empty sprite has nothing to fit the geometry to (the tight bounding box becomes invalid), so it gets no render geometry
+    void ApplyEmptyRenderGeometry(UPaperSprite* Sprite)
+    {
+        if (FSpriteGeometryCollection* RenderGeometry = GetRenderGeometry(Sprite))
+        {
+            RenderGeometry->Shapes.Empty();
+            RenderGeometry->GeometryType = ESpritePolygonMode::FullyCustom;
+        }
+    }
+
+    void ApplyRenderGeometry(UPaperSprite* Sprite, const FPaperZDExtractFlipbookSpriteSettings& Settings)
+    {
+        FSpriteGeometryCollection* RenderGeometry = GetRenderGeometry(Sprite);
+        if (!RenderGeometry)
+        {
+            return;
+        }
+
+        if (Settings.RenderGeometryType != ESpritePolygonMode::FullyCustom)
+        {
+            RenderGeometry->GeometryType = Settings.RenderGeometryType;
+            return;
+        }
+
+        // Build the reference geometry first, then move each of its 4 vertices by its offset and freeze it as fully custom
+        const bool bValidReference = Settings.CustomRenderGeometryReference != ESpritePolygonMode::FullyCustom;
+        RenderGeometry->GeometryType = bValidReference ? Settings.CustomRenderGeometryReference.GetValue() : ESpritePolygonMode::TightBoundingBox;
+        Sprite->PostEditChange();
+
+        for (FSpriteGeometryShape& Shape : RenderGeometry->Shapes)
+        {
+            // Only quad shapes (Source/Tight bounding box) have the 4 vertices the offsets map to
+            if (Shape.Vertices.Num() != 4)
+            {
+                UE_LOG(LogTemp, Warning, TEXT("Custom render geometry offsets require a 4 vertex reference geometry (Source/Tight bounding box), the offsets were ignored."));
+                continue;
+            }
+
+            for (int32 VertexIndex = 0; VertexIndex < 4; ++VertexIndex)
+            {
+                Shape.Vertices[VertexIndex] += Settings.CustomRenderGeometryOffset[VertexIndex];
+            }
+
+            // The shape is no longer a box once the vertices move
+            Shape.ShapeType = ESpriteShapeType::Polygon;
+        }
+
+        RenderGeometry->GeometryType = ESpritePolygonMode::FullyCustom;
+    }
 }
 
 void SPaperZDExtractFlipbookFromTextureDialog::Construct(const FArguments& InArgs, UTexture2D* Texture)
@@ -431,6 +568,11 @@ void SPaperZDExtractFlipbookFromTextureDialog::Construct(const FArguments& InArg
                                 [
                                     SNew(SEditableTextBox)
                                     .HintText(FText::FromString("Preset Name"))
+                                    .Text_Lambda([this]() { return FText::FromString(NewPresetName); })
+                                    .OnTextChanged_Lambda([this](const FText& NewText)
+                                    {
+                                        NewPresetName = NewText.ToString();
+                                    })
                                     .OnTextCommitted_Lambda([this](const FText& NewText, ETextCommit::Type CommitType)
                                     {
                                         NewPresetName = NewText.ToString();
@@ -591,6 +733,7 @@ FReply SPaperZDExtractFlipbookFromTextureDialog::ApplyPresetClicked()
         {
             DialogSettings->Animation = Preset->AnimationSettings;
             DialogSettings->Flipbooks = Preset->FlipbookSettings;
+            NewPresetName = Preset->PresetName;
             PreviewSelectedFlipbooks();
         }
     }
@@ -613,6 +756,7 @@ FReply SPaperZDExtractFlipbookFromTextureDialog::DeletePresetClicked()
             PluginSettings->TryUpdateDefaultConfigFile();
             SavedPresetOptions.Remove(SelectedPresetOption);
             SelectedPresetOption = SavedPresetOptions[0];
+            NewPresetName.Empty();
             SavedPresetComboBox->RefreshOptions();
         }
     }
@@ -656,13 +800,25 @@ void SPaperZDExtractFlipbookFromTextureDialog::ExtractFlipbooks()
     TArray<UObject*> ObjectsToSync;
     bool bCancelled = false;
 
-    for (int32 i = 0; i < DialogSettings->Flipbooks.Num(); ++i)
+    // Read once, used to detect fully transparent sprites
+    TArray<uint8> TextureAlpha;
+    SPaperZDExtractFlipbookFromTextureHelper::LoadTextureAlpha(SourceTexture, TextureAlpha);
+
+    // A single task for all the flipbooks, so the progress bar shows the overall progress (1 frame per sprite + 1 per generated flipbook)
+    const int32 NumFlipbooks = DialogSettings->Flipbooks.Num();
+    float TotalWork = 0.0f;
+    for (int32 i = 0; i < NumFlipbooks; ++i)
+    {
+        TotalWork += Flipbooks[i].Sprites.Num() + (DialogSettings->Flipbooks[i].Flipbook.bGenerateFlipbook ? 1 : 0);
+    }
+
+    FScopedSlowTask Feedback(TotalWork, NSLOCTEXT("TiledIntegration", "TiledIntegration_ExtractFlipbooksFromTexture", "Extracting Flipbooks From Texture"));
+    Feedback.MakeDialog(true);
+
+    for (int32 i = 0; i < NumFlipbooks; ++i)
     {
         const FPaperZDExtractFlipbookSettings& FlipbookSettings = DialogSettings->Flipbooks[i];
         FPaperZDExtractedFlipbook& ExtractedFlipbook = Flipbooks[i];
-
-        FScopedSlowTask Feedback(ExtractedFlipbook.Sprites.Num() + 1, NSLOCTEXT("TiledIntegration", "TiledIntegration_ExtractSpritesFromTexture", "Extracting Flipbook From Texture"));
-        Feedback.MakeDialog(true);
 
         FString SpriteNamingTemplate = FlipbookSettings.Naming.SpriteNamingTemplate;
         if (SpriteNamingTemplate.Find(TEXT("{1}")) == INDEX_NONE && (FlipbookSettings.Extraction.NumCellsX > 1 || FlipbookSettings.Extraction.NumCellsY > 1))
@@ -671,9 +827,10 @@ void SPaperZDExtractFlipbookFromTextureDialog::ExtractFlipbooks()
         }
 
         TArray<UPaperSprite*> SpritesExtracted;
+        int32 SpriteProgressIndex = 0;
         for (const FPaperZDExtractedSprite& ExtractedSprite : ExtractedFlipbook.Sprites)
         {
-            Feedback.EnterProgressFrame(1, NSLOCTEXT("TiledIntegration", "TiledIntegration_ExtractSpritesFromTexture", "Extracting Sprites From Texture"));
+            Feedback.EnterProgressFrame(1, FText::Format(NSLOCTEXT("TiledIntegration", "TiledIntegration_ExtractSprite", "Flipbook {0}/{1}: Extracting sprite {2}/{3}"), FText::AsNumber(i + 1), FText::AsNumber(NumFlipbooks), FText::AsNumber(++SpriteProgressIndex), FText::AsNumber(ExtractedFlipbook.Sprites.Num())));
 
             FString SpriteName = SpriteNamingTemplate;
             SpriteName.ReplaceInline(TEXT("{0}"), *DialogSettings->Naming.SpriteNamingTemplate);
@@ -730,13 +887,20 @@ void SPaperZDExtractFlipbookFromTextureDialog::ExtractFlipbooks()
                 const FVector2D TargetPivotPoint = SPaperZDExtractFlipbookFromTextureHelper::GetResultPivotPoint(NewAsset, FlipbookSettings);
                 NewAsset->SetPivotMode(FlipbookSettings.Sprite.PivotMode, TargetPivotPoint);
                 
-                if (FStructProperty* StructProp = FindFProperty<FStructProperty>(UPaperSprite::StaticClass(), TEXT("RenderGeometry")))
+                if (SPaperZDExtractFlipbookFromTextureHelper::IsRectFullyTransparent(SourceTexture, TextureAlpha, SpriteRect))
                 {
-                    void* StructPtr = StructProp->ContainerPtrToValuePtr<void>(NewAsset);
+                    SPaperZDExtractFlipbookFromTextureHelper::ApplyEmptyRenderGeometry(NewAsset);
+                }
+                else
+                {
+                    SPaperZDExtractFlipbookFromTextureHelper::ApplyRenderGeometry(NewAsset, FlipbookSettings.Sprite);
+                }
 
-                    if (FByteProperty* ByteProp = CastField<FByteProperty>(StructProp->Struct->FindPropertyByName(TEXT("GeometryType"))))
+                if (FlipbookSettings.Sprite.Material)
+                {
+                    if (FObjectProperty* Property = FindFProperty<FObjectProperty>(UPaperSprite::StaticClass(), TEXT("DefaultMaterial")))
                     {
-                        ByteProp->SetIntPropertyValue(ByteProp->ContainerPtrToValuePtr<void>(StructPtr),(int64)FlipbookSettings.Sprite.RenderGeometryType);
+                        Property->SetObjectPropertyValue_InContainer(NewAsset, FlipbookSettings.Sprite.Material);
                     }
                 }
 
@@ -764,10 +928,15 @@ void SPaperZDExtractFlipbookFromTextureDialog::ExtractFlipbooks()
             }
         }
 
-        bCancelled |= !FlipbookSettings.Flipbook.bGenerateFlipbook;
-        if (!bCancelled)
+        if (bCancelled)
         {
-            Feedback.EnterProgressFrame(1, NSLOCTEXT("TiledIntegration", "TiledIntegration_ExtractSpritesFromTexture", "Generating Flipbook"));
+            break;
+        }
+
+        // Only skips this flipbook, the next ones and the animation assets are still generated
+        if (FlipbookSettings.Flipbook.bGenerateFlipbook)
+        {
+            Feedback.EnterProgressFrame(1, FText::Format(NSLOCTEXT("TiledIntegration", "TiledIntegration_GenerateFlipbook", "Flipbook {0}/{1}: Generating flipbook"), FText::AsNumber(i + 1), FText::AsNumber(NumFlipbooks)));
             UPaperFlipbookFactory* FlipbookFactory = NewObject<UPaperFlipbookFactory>();
             FlipbookFactory->KeyFrames.Empty();
 
@@ -1250,6 +1419,11 @@ void FPaperZDExtractFlipbookFromTextureViewportClient::Draw(FViewport* InViewpor
             {
                 const FPaperZDExtractedSprite& Sprite = ExtractedFlipbook.Sprites[j];
                 DrawSprite(Canvas, RectOutlineColor, Sprite, i, j);
+
+                if (FlipbookSettings.Sprite.bPreviewBoundingBox)
+                {
+                    DrawBoundingBoxPreview(Canvas, FlipbookSettings.Sprite, Sprite.Rect);
+                }
             }
         }
     }
@@ -1264,6 +1438,91 @@ FLinearColor FPaperZDExtractFlipbookFromTextureViewportClient::GetBackgroundColo
     else
     {
         return FEditorViewportClient::GetBackgroundColor();
+    }
+}
+
+FIntRect FPaperZDExtractFlipbookFromTextureViewportClient::GetTightRect(const FIntRect& SpriteRect)
+{
+    const TTuple<int32, int32, int32, int32> Key(SpriteRect.Min.X, SpriteRect.Min.Y, SpriteRect.Max.X, SpriteRect.Max.Y);
+    if (const FIntRect* Cached = TightRectCache.Find(Key))
+    {
+        return *Cached;
+    }
+
+    // Read the alpha of the texture once
+    UTexture2D* Texture = TextureBeingExtracted.Get();
+    if (!bTextureAlphaLoaded && Texture)
+    {
+        bTextureAlphaLoaded = true;
+        SPaperZDExtractFlipbookFromTextureHelper::LoadTextureAlpha(Texture, TextureAlpha);
+    }
+
+    // A fully transparent sprite, or a texture that can't be read, keeps the source rect
+    FIntRect Result = SpriteRect;
+    if (SPaperZDExtractFlipbookFromTextureHelper::IsTextureAlphaValid(Texture, TextureAlpha))
+    {
+        SPaperZDExtractFlipbookFromTextureHelper::FindOpaqueBounds(Texture, TextureAlpha, SpriteRect, Result);
+    }
+
+    TightRectCache.Add(Key, Result);
+    return Result;
+}
+
+void FPaperZDExtractFlipbookFromTextureViewportClient::DrawBoundingBoxPreview(FCanvas* Canvas, const FPaperZDExtractFlipbookSpriteSettings& SpriteSettings, const FIntRect& SpriteRect)
+{
+    const bool bFullyCustom = SpriteSettings.RenderGeometryType == ESpritePolygonMode::FullyCustom;
+    ESpritePolygonMode::Type BaseType = bFullyCustom ? SpriteSettings.CustomRenderGeometryReference.GetValue() : SpriteSettings.RenderGeometryType.GetValue();
+
+    // Same fallback as the generation when the reference is not valid
+    if (BaseType == ESpritePolygonMode::FullyCustom)
+    {
+        BaseType = ESpritePolygonMode::TightBoundingBox;
+    }
+
+    // The preview is approximate: a fully transparent sprite still shows its source rect even though it gets no render geometry, and Diced shows a single box instead of the diced cells
+
+    // Only the box based geometry types can be previewed
+    FIntRect BaseRect;
+    switch (BaseType)
+    {
+        case ESpritePolygonMode::SourceBoundingBox:
+        case ESpritePolygonMode::Diced:
+            BaseRect = SpriteRect;
+            break;
+
+        case ESpritePolygonMode::TightBoundingBox:
+            BaseRect = GetTightRect(SpriteRect);
+            break;
+
+        default:
+            return;
+    }
+
+    // Top-Left, Top-Right, Bottom-Right, Bottom-Left, same order as the custom offsets
+    FVector2D Vertices[4] =
+    {
+        FVector2D(BaseRect.Min.X, BaseRect.Min.Y),
+        FVector2D(BaseRect.Max.X, BaseRect.Min.Y),
+        FVector2D(BaseRect.Max.X, BaseRect.Max.Y),
+        FVector2D(BaseRect.Min.X, BaseRect.Max.Y)
+    };
+
+    for (int32 VertexIndex = 0; VertexIndex < 4; ++VertexIndex)
+    {
+        if (bFullyCustom)
+        {
+            Vertices[VertexIndex] += SpriteSettings.CustomRenderGeometryOffset[VertexIndex];
+        }
+
+        Vertices[VertexIndex] = (Vertices[VertexIndex] - FVector2D(ZoomPos)) * ZoomAmount;
+    }
+
+    const FLinearColor PreviewColor(1.0f, 0.25f, 0.0f);
+    for (int32 VertexIndex = 0; VertexIndex < 4; ++VertexIndex)
+    {
+        FCanvasLineItem Line(Vertices[VertexIndex], Vertices[(VertexIndex + 1) % 4]);
+        Line.SetColor(PreviewColor);
+        Canvas->DrawItem(Line);
     }
 }
 

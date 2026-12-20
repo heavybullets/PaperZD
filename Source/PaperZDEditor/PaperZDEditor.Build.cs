@@ -82,6 +82,7 @@ public class PaperZDEditor : ModuleRules
                 "Paper2DEditor",
                 "ToolWidgets",
                 "RenderCore",
+                "ImageCore",
 
                 //Plugin Management
                 "Projects",
