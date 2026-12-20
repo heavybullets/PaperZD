@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 33,
-	"VersionName": "2.2.4",
+	"Version": 34,
+	"VersionName": "2.2.5",
 	"FriendlyName": "PaperZD",
 	"Description": "Animation Graph and Notify Support for 2D Development",
 	"Category": "Other",
