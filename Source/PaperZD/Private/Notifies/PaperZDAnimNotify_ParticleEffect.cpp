@@ -2,16 +2,8 @@
 
 #include "PaperZDAnimNotify_ParticleEffect.h"
 #include "Components/SceneComponent.h"
-#include "Misc/EngineVersionComparison.h"
 #include "Particles/ParticleSystem.h"
-
-#if UE_VERSION_OLDER_THAN(5, 9, 0)
-#include "Kismet/GameplayStatics.h"
-using FPaperZDParticleSpawner = UGameplayStatics;
-#else
-#include "CascadeFunctionLibrary.h"
-using FPaperZDParticleSpawner = UCascadeFunctionLibrary;
-#endif
+#include "PaperZDParticleSpawner.h"
 
 #if ZD_VERSION_INLINED_CPP_SUPPORT
 #include UE_INLINE_GENERATED_CPP_BY_NAME(PaperZDAnimNotify_ParticleEffect)
@@ -71,7 +63,7 @@ void UPaperZDAnimNotify_ParticleEffect::OnReceiveNotify_Implementation(UPaperZDA
 
 		if (bAttached)
 		{
-			FPaperZDParticleSpawner::SpawnEmitterAttached(PSTemplate, SequenceRenderComponent.Get(), SocketName, LocationOffset, RotationOffset, Scale);
+			UPaperZDParticleSpawner::SpawnEmitterAttached(PSTemplate, SequenceRenderComponent.Get(), SocketName, LocationOffset, RotationOffset, Scale);
 		}
 		else
 		{
@@ -80,7 +72,7 @@ void UPaperZDAnimNotify_ParticleEffect::OnReceiveNotify_Implementation(UPaperZDA
 			SpawnTransform.SetLocation(Transform.TransformPosition(LocationOffset));
 			SpawnTransform.SetRotation(Transform.GetRotation() * RotationOffsetQuat);
 			SpawnTransform.SetScale3D(Scale);
-			FPaperZDParticleSpawner::SpawnEmitterAtLocation(SequenceRenderComponent->GetWorld(), PSTemplate, SpawnTransform);
+			UPaperZDParticleSpawner::SpawnEmitterAtLocation(SequenceRenderComponent->GetWorld(), PSTemplate, SpawnTransform);
 		}
 	}
 	else if (!PSTemplate)

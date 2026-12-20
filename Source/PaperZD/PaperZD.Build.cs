@@ -70,6 +70,7 @@ public class PaperZD : ModuleRules
 			);
 
 #if UE_5_9_OR_LATER
+		// UE 5.9 moved the Cascade particle runtime (UParticleSystem, SpawnEmitterAttached) into the Cascade plugin.
 		PrivateDependencyModuleNames.Add("CascadeRuntime");
 #endif
 

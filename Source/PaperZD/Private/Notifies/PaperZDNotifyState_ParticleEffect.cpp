@@ -2,17 +2,9 @@
 
 #include "Notifies/PaperZDNotifyState_ParticleEffect.h"
 #include "Components/SceneComponent.h"
-#include "Misc/EngineVersionComparison.h"
 #include "Particles/ParticleSystem.h"
 #include "Particles/ParticleSystemComponent.h"
-
-#if UE_VERSION_OLDER_THAN(5, 9, 0)
-#include "Kismet/GameplayStatics.h"
-using FPaperZDParticleSpawner = UGameplayStatics;
-#else
-#include "CascadeFunctionLibrary.h"
-using FPaperZDParticleSpawner = UCascadeFunctionLibrary;
-#endif
+#include "PaperZDParticleSpawner.h"
 
 #if ZD_VERSION_INLINED_CPP_SUPPORT
 #include UE_INLINE_GENERATED_CPP_BY_NAME(PaperZDNotifyState_ParticleEffect)
@@ -63,7 +55,7 @@ void UPaperZDNotifyState_ParticleEffect::OnNotifyBegin_Implementation(UPaperZDAn
 {
 	if (PSTemplate && SequenceRenderComponent.IsValid())
 	{
-		UParticleSystemComponent* Component = FPaperZDParticleSpawner::SpawnEmitterAttached(PSTemplate, SequenceRenderComponent.Get(), SocketName, LocationOffset, RotationOffset, Scale, EAttachLocation::KeepRelativeOffset, !bDestroyAtEnd);
+		UParticleSystemComponent* Component = UPaperZDParticleSpawner::SpawnEmitterAttached(PSTemplate, SequenceRenderComponent.Get(), SocketName, LocationOffset, RotationOffset, Scale, EAttachLocation::KeepRelativeOffset, !bDestroyAtEnd);
 		if (Component)
 		{
 			Component->ComponentTags.AddUnique(GetSpawnedComponentTag());
